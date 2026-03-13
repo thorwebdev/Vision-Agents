@@ -15,7 +15,7 @@ try:
     import sounddevice as sd
 
     SOUNDDEVICE_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
     sd = None  # type: ignore[assignment]
     SOUNDDEVICE_AVAILABLE = False
 
