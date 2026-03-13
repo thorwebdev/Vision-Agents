@@ -814,8 +814,7 @@ class Agent:
 
     def _start_tracing(self, call: Call) -> None:
         self._root_span = self.tracer.start_span("join").__enter__()
-        call_id = call.id if call is not None else ""
-        self._root_span.set_attribute("call_id", call_id)
+        self._root_span.set_attribute("call_id", call.id)
         if self.agent_user.id:
             self._root_span.set_attribute("agent_id", self.agent_user.id)
         self._root_ctx = set_span_in_context(self._root_span)

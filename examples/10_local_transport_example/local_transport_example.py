@@ -18,7 +18,7 @@ import asyncio
 import logging
 import signal
 import sys
-from typing import Any, Dict, Optional
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -43,21 +43,20 @@ load_dotenv()
 
 
 async def create_agent(
-    input_device: Optional[int] = None,
-    output_device: Optional[int] = None,
-    video_device: Optional[str] = None,
+    input_device: int | None = None,
+    output_device: int | None = None,
+    video_device: str | None = None,
 ) -> Agent:
     """Create an agent with LocalTransport for local audio/video I/O."""
     llm = gemini.LLM()
 
-    # Get device sample rates to ensure proper configuration
     input_sample_rate = get_device_sample_rate(input_device, is_input=True)
     output_sample_rate = get_device_sample_rate(output_device, is_input=False)
 
-    logger.info(f"Using input sample rate: {input_sample_rate}Hz")
-    logger.info(f"Using output sample rate: {output_sample_rate}Hz")
+    logger.info("Using input sample rate: %dHz", input_sample_rate)
+    logger.info("Using output sample rate: %dHz", output_sample_rate)
     if video_device:
-        logger.info(f"Using video device: {video_device}")
+        logger.info("Using video device: %s", video_device)
 
     transport = LocalTransport(
         sample_rate=output_sample_rate,  # Use output device's native rate
@@ -82,17 +81,17 @@ async def create_agent(
 
     # Register a sample function
     @llm.register_function(description="Get current weather for a location")
-    async def get_weather(location: str) -> Dict[str, Any]:
+    async def get_weather(location: str) -> dict[str, Any]:
         return await get_weather_by_location(location)
 
     return agent
 
 
 async def run_agent(
-    input_device: Optional[int] = None,
-    output_device: Optional[int] = None,
-    video_device: Optional[str] = None,
-):
+    input_device: int | None = None,
+    output_device: int | None = None,
+    video_device: str | None = None,
+) -> None:
     """Run the agent with local audio/video transport."""
     agent = await create_agent(input_device, output_device, video_device)
 

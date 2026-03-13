@@ -594,9 +594,7 @@ class LocalTransport(EdgeTransport):
         try:
             while self._running:
                 assert self._loop is not None
-                data = await self._loop.run_in_executor(
-                    None, self._audio_input.read
-                )
+                data = await self._loop.run_in_executor(None, self._audio_input.read)
                 if data is not None:
                     self._emit_audio_event(data)
         except asyncio.CancelledError:

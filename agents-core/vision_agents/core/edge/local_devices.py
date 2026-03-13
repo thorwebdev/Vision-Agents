@@ -9,7 +9,7 @@ import glob
 import logging
 import platform
 import subprocess
-from typing import Any
+from typing import TypedDict
 
 try:
     import sounddevice as sd
@@ -28,6 +28,12 @@ except ImportError:
     PYAV_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+
+class CameraDevice(TypedDict):
+    index: int
+    name: str
+    device: str
 
 
 def _check_sounddevice() -> None:
@@ -153,11 +159,11 @@ def get_device_sample_rate(device_index: int | None, is_input: bool = True) -> i
     return int(device_info["default_samplerate"])
 
 
-def list_cameras() -> list[dict[str, Any]]:
+def list_cameras() -> list[CameraDevice]:
     """List available cameras on the system."""
     _check_pyav()
 
-    cameras: list[dict[str, Any]] = []
+    cameras: list[CameraDevice] = []
     system = platform.system()
 
     if system == "Darwin":
