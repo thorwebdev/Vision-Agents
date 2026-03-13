@@ -37,6 +37,7 @@ from ..llm.events import (
     LLMResponseChunkEvent,
     LLMResponseCompletedEvent,
     RealtimeAgentSpeechTranscriptionEvent,
+    RealtimeAudioOutputDoneEvent,
     RealtimeAudioOutputEvent,
     RealtimeUserSpeechTranscriptionEvent,
 )
@@ -936,7 +937,7 @@ class Agent:
         self._call_ended_event = None
         self._joined_at = 0.0
         self.clear_call_logging_context()
-        self.events.stop()
+        await self.events.shutdown()
         self._closed = True
         self.logger.info("🤖 Agent stopped")
 
@@ -1464,6 +1465,11 @@ class Agent:
                     and not self.audio_publishers
                 ):
                     await self._audio_track.write(event.data)
+
+            @self.events.subscribe
+            async def on_audio_done(_: RealtimeAudioOutputDoneEvent):
+                if self._audio_track is not None and not self.audio_publishers:
+                    await self._audio_track.flush()
 
         # Set up video track if video publishers are available
         if self.publish_video:
