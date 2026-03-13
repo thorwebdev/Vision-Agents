@@ -37,6 +37,67 @@ def mock_sounddevice():
         yield mock_sd
 
 
+class _FakeAudioOutput:
+    """Minimal AudioOutput for testing (satisfies the protocol via duck typing)."""
+
+    def __init__(self, sample_rate: int = 48000, channels: int = 2):
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self.started = False
+        self.stopped = False
+        self.written: list[np.ndarray] = []
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def channels(self) -> int:
+        return self._channels
+
+    def start(self) -> None:
+        self.started = True
+
+    def write(self, samples: np.ndarray) -> None:
+        self.written.append(samples.copy())
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class _FakeAudioInput:
+    """Minimal AudioInput for testing (satisfies the protocol via duck typing)."""
+
+    def __init__(self, sample_rate: int = 48000, channels: int = 1):
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self.started = False
+        self.stopped = False
+        self._data: list[np.ndarray] = []
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def channels(self) -> int:
+        return self._channels
+
+    def enqueue(self, data: np.ndarray) -> None:
+        self._data.append(data)
+
+    def start(self) -> None:
+        self.started = True
+
+    def read(self) -> np.ndarray | None:
+        if self._data:
+            return self._data.pop(0)
+        return None
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
 @pytest.fixture
 def mock_av():
     """Mock av (PyAV) module for CI compatibility."""
@@ -83,21 +144,24 @@ class TestLocalOutputAudioTrack(BaseTest):
         """Test creating an output audio track."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2)
-        assert track._sample_rate == 48000
-        assert track._channels == 2
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
+        assert output.sample_rate == 48000
+        assert output.channels == 2
         assert not track._stopped
 
     async def test_audio_track_start(self, mock_sounddevice):
         """Test starting the audio output stream."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
         track.start()
 
         assert track._running
         assert track._playback_thread is not None
         assert track._playback_thread.is_alive()
+        assert output.started
 
         # Clean up
         track.stop()
@@ -106,7 +170,8 @@ class TestLocalOutputAudioTrack(BaseTest):
         """Test writing PCM data to the track."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
         track.start()
 
         # Create test PCM data
@@ -127,18 +192,21 @@ class TestLocalOutputAudioTrack(BaseTest):
         """Test stopping the audio track."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
         track.start()
         track.stop()
 
         assert track._stopped
         assert not track._running
+        assert output.stopped
 
     async def test_audio_track_flush(self, mock_sounddevice):
         """Test flushing the audio track clears the queue."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
         track.start()
 
         # Add some data to the queue
@@ -161,7 +229,8 @@ class TestLocalOutputAudioTrack(BaseTest):
         """Test that the playback thread processes queued data."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2, blocksize=4)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
         track.start()
 
         # Put data in the queue
@@ -169,10 +238,11 @@ class TestLocalOutputAudioTrack(BaseTest):
         track._queue.put(test_data)
 
         # Give the playback thread time to process
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.2)
 
         # Queue should be empty after processing
         assert track._queue.empty()
+        assert len(output.written) == 1
 
         track.stop()
 
@@ -180,7 +250,8 @@ class TestLocalOutputAudioTrack(BaseTest):
         """Test that the audio queue has a max size to prevent memory buildup."""
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2, blocksize=4)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
 
         # Queue should have a max size
         assert track._queue.maxsize == 100
@@ -190,7 +261,8 @@ class TestLocalOutputAudioTrack(BaseTest):
         from vision_agents.core.edge.local_transport import LocalOutputAudioTrack
 
         # Create track with 48kHz stereo output
-        track = LocalOutputAudioTrack(sample_rate=48000, channels=2)
+        output = _FakeAudioOutput(sample_rate=48000, channels=2)
+        track = LocalOutputAudioTrack(audio_output=output)
         track.start()
 
         # Write 16kHz mono data
@@ -221,10 +293,26 @@ class TestLocalTransport(BaseTest):
             output_channels=2,
         )
 
-        assert transport._sample_rate == 48000
-        assert transport._input_channels == 1
-        assert transport._output_channels == 2
+        assert transport._audio_input.sample_rate == 48000
+        assert transport._audio_input.channels == 1
+        assert transport._audio_output.channels == 2
         assert not transport._running
+
+    async def test_transport_with_custom_backends(self, mock_sounddevice):
+        """Test LocalTransport with custom audio backends."""
+        from vision_agents.core.edge.local_transport import LocalTransport
+
+        fake_input = _FakeAudioInput(sample_rate=16000, channels=1)
+        fake_output = _FakeAudioOutput(sample_rate=16000, channels=2)
+
+        transport = LocalTransport(
+            audio_input=fake_input,
+            audio_output=fake_output,
+        )
+
+        assert transport._audio_input is fake_input
+        assert transport._audio_output is fake_output
+        assert transport._audio_input.sample_rate == 16000
 
     async def test_create_audio_track(self, mock_sounddevice):
         """Test creating an output audio track via transport."""
@@ -234,16 +322,15 @@ class TestLocalTransport(BaseTest):
         track = transport.create_audio_track(sample_rate=48000, stereo=True)
 
         assert track is not None
-        assert track._sample_rate == 48000
-        assert track._channels == 2
+        assert track._audio_output is transport._audio_output
 
     async def test_join_starts_microphone(self, mock_sounddevice):
         """Test that join() starts microphone capture."""
         from vision_agents.core.edge.local_transport import LocalTransport
 
-        transport = LocalTransport()
+        fake_input = _FakeAudioInput(sample_rate=48000)
+        transport = LocalTransport(audio_input=fake_input)
 
-        # Mock agent
         mock_agent = MagicMock()
         mock_agent.agent_user = MagicMock()
 
@@ -251,8 +338,7 @@ class TestLocalTransport(BaseTest):
 
         assert transport._running
         assert connection is not None
-        mock_sounddevice.InputStream.assert_called_once()
-        mock_sounddevice.InputStream.return_value.start.assert_called_once()
+        assert fake_input.started
 
         # Cleanup
         await transport.close()
@@ -261,7 +347,8 @@ class TestLocalTransport(BaseTest):
         """Test that close() stops all audio."""
         from vision_agents.core.edge.local_transport import LocalTransport
 
-        transport = LocalTransport()
+        fake_input = _FakeAudioInput(sample_rate=48000)
+        transport = LocalTransport(audio_input=fake_input)
 
         mock_agent = MagicMock()
         await transport.join(mock_agent)
@@ -269,8 +356,7 @@ class TestLocalTransport(BaseTest):
         await transport.close()
 
         assert not transport._running
-        mock_sounddevice.InputStream.return_value.stop.assert_called_once()
-        mock_sounddevice.InputStream.return_value.close.assert_called_once()
+        assert fake_input.stopped
 
     async def test_publish_tracks_starts_output(self, mock_sounddevice):
         """Test that publish_tracks starts the audio output."""
@@ -375,7 +461,8 @@ class TestLocalConnection(BaseTest):
         """Test closing the connection stops audio."""
         from vision_agents.core.edge.local_transport import LocalTransport
 
-        transport = LocalTransport()
+        fake_input = _FakeAudioInput(sample_rate=48000)
+        transport = LocalTransport(audio_input=fake_input)
         mock_agent = MagicMock()
         connection = await transport.join(mock_agent)
 
@@ -387,8 +474,8 @@ class TestLocalConnection(BaseTest):
 class TestAudioReceivedEvent(BaseTest):
     """Tests for audio event emission."""
 
-    async def test_microphone_emits_audio_event(self, mock_sounddevice):
-        """Test that microphone input emits AudioReceivedEvent."""
+    async def test_emit_audio_event(self, mock_sounddevice):
+        """Test that _emit_audio_event emits AudioReceivedEvent."""
         from vision_agents.core.edge.local_transport import LocalTransport
         from vision_agents.core.edge.events import AudioReceivedEvent
         from vision_agents.core.edge.types import Participant
@@ -402,7 +489,7 @@ class TestAudioReceivedEvent(BaseTest):
             received_events.append(event)
 
         mock_data = np.array([[100], [200], [300], [400]], dtype=np.int16)
-        await transport._microphone_callback_async(mock_data)
+        transport._emit_audio_event(mock_data)
 
         await asyncio.sleep(0.01)
 
@@ -413,6 +500,74 @@ class TestAudioReceivedEvent(BaseTest):
         assert isinstance(event.participant, Participant)
         assert event.participant.user_id == "local-user"
         assert event.participant.id == "local-session"
+
+    async def test_mic_polling_with_custom_input(self, mock_sounddevice):
+        """Test that the mic polling loop reads from a custom AudioInput."""
+        from vision_agents.core.edge.local_transport import LocalTransport
+        from vision_agents.core.edge.events import AudioReceivedEvent
+
+        fake_input = _FakeAudioInput(sample_rate=16000, channels=1)
+        transport = LocalTransport(audio_input=fake_input)
+
+        received_events: list[AudioReceivedEvent] = []
+
+        @transport.events.subscribe
+        async def on_audio(event: AudioReceivedEvent):
+            received_events.append(event)
+
+        mock_agent = MagicMock()
+        await transport.join(mock_agent)
+
+        # Enqueue some audio data for the polling loop to pick up
+        fake_input.enqueue(np.array([100, 200, 300], dtype=np.int16))
+
+        # Give the polling loop time to process
+        await asyncio.sleep(0.3)
+
+        assert len(received_events) >= 1
+        event = received_events[0]
+        assert event.pcm_data is not None
+        assert event.pcm_data.sample_rate == 16000
+
+        await transport.close()
+
+
+class TestAudioProtocols(BaseTest):
+    """Tests for AudioInput/AudioOutput protocol conformance."""
+
+    def test_fake_input_satisfies_protocol(self, mock_sounddevice):
+        """Test that _FakeAudioInput satisfies the AudioInput protocol."""
+        from vision_agents.core.edge.local_transport import AudioInput
+
+        fake = _FakeAudioInput()
+        assert isinstance(fake, AudioInput)
+
+    def test_fake_output_satisfies_protocol(self, mock_sounddevice):
+        """Test that _FakeAudioOutput satisfies the AudioOutput protocol."""
+        from vision_agents.core.edge.local_transport import AudioOutput
+
+        fake = _FakeAudioOutput()
+        assert isinstance(fake, AudioOutput)
+
+    def test_sounddevice_input_satisfies_protocol(self, mock_sounddevice):
+        """Test that SoundDeviceInput satisfies the AudioInput protocol."""
+        from vision_agents.core.edge.local_transport import (
+            AudioInput,
+            SoundDeviceInput,
+        )
+
+        sdi = SoundDeviceInput()
+        assert isinstance(sdi, AudioInput)
+
+    def test_sounddevice_output_satisfies_protocol(self, mock_sounddevice):
+        """Test that SoundDeviceOutput satisfies the AudioOutput protocol."""
+        from vision_agents.core.edge.local_transport import (
+            AudioOutput,
+            SoundDeviceOutput,
+        )
+
+        sdo = SoundDeviceOutput()
+        assert isinstance(sdo, AudioOutput)
 
 
 class TestListAudioDevices(BaseTest):

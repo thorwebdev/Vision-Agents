@@ -1,9 +1,13 @@
 """
 LocalTransport: EdgeTransport implementation for local audio/video I/O.
 
-Uses sounddevice for microphone input and speaker output, and PyAV for
-camera capture, enabling vision agents to run locally without cloud
-edge infrastructure.
+Uses pluggable audio backends for microphone input and speaker output,
+and PyAV for camera capture, enabling vision agents to run locally
+without cloud edge infrastructure.
+
+Audio backends default to sounddevice but can be replaced with custom
+implementations (e.g. GStreamer) by passing objects satisfying the
+AudioInput / AudioOutput protocols.
 """
 
 import asyncio
@@ -12,7 +16,7 @@ import platform
 import queue
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -54,13 +58,177 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _check_sounddevice() -> None:
-    """Raise ImportError if sounddevice is not available."""
-    if not SOUNDDEVICE_AVAILABLE:
-        raise ImportError(
-            "sounddevice is required for LocalTransport. "
-            "Install it with: pip install sounddevice"
+@runtime_checkable
+class AudioInput(Protocol):
+    """Protocol for microphone-like audio input sources.
+
+    Implementations provide blocking reads of raw audio samples.
+    The returned numpy arrays should be int16 format.
+    """
+
+    def start(self) -> None: ...
+    def read(self) -> np.ndarray | None: ...
+    def stop(self) -> None: ...
+
+    @property
+    def sample_rate(self) -> int: ...
+
+    @property
+    def channels(self) -> int: ...
+
+
+@runtime_checkable
+class AudioOutput(Protocol):
+    """Protocol for speaker-like audio output sinks.
+
+    Implementations accept flat int16 numpy arrays (interleaved channels)
+    via blocking writes.
+    """
+
+    def start(self) -> None: ...
+    def write(self, samples: np.ndarray) -> None: ...
+    def stop(self) -> None: ...
+
+    @property
+    def sample_rate(self) -> int: ...
+
+    @property
+    def channels(self) -> int: ...
+
+
+class SoundDeviceInput:
+    """Default AudioInput implementation using sounddevice."""
+
+    def __init__(
+        self,
+        sample_rate: int = 48000,
+        channels: int = 1,
+        blocksize: int = 1024,
+        device: int | None = None,
+    ):
+        if not SOUNDDEVICE_AVAILABLE:
+            raise ImportError(
+                "sounddevice is required for SoundDeviceInput. "
+                "Install it with: pip install sounddevice"
+            )
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self._blocksize = blocksize
+        self._device = device
+        self._stream: Any = None
+        self._buffer: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def channels(self) -> int:
+        return self._channels
+
+    def _callback(
+        self,
+        indata: np.ndarray,
+        frames: int,
+        time_info: object,
+        status: object,
+    ) -> None:
+        if status:
+            logger.warning("Audio input status: %s", status)
+        try:
+            self._buffer.put_nowait(indata.copy())
+        except queue.Full:
+            pass
+
+    def start(self) -> None:
+        self._stream = sd.InputStream(
+            samplerate=self._sample_rate,
+            channels=self._channels,
+            dtype="int16",
+            blocksize=self._blocksize,
+            device=self._device,
+            callback=self._callback,
         )
+        self._stream.start()
+        logger.info(
+            "Started SoundDevice input: %dHz, %d channels",
+            self._sample_rate,
+            self._channels,
+        )
+
+    def read(self) -> np.ndarray | None:
+        """Block until audio data is available (up to 100ms timeout)."""
+        try:
+            return self._buffer.get(timeout=0.1)
+        except queue.Empty:
+            return None
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.close()
+            self._stream = None
+            logger.info("Stopped SoundDevice input")
+
+
+class SoundDeviceOutput:
+    """Default AudioOutput implementation using sounddevice."""
+
+    def __init__(
+        self,
+        sample_rate: int = 48000,
+        channels: int = 2,
+        blocksize: int = 2048,
+        device: int | None = None,
+    ):
+        if not SOUNDDEVICE_AVAILABLE:
+            raise ImportError(
+                "sounddevice is required for SoundDeviceOutput. "
+                "Install it with: pip install sounddevice"
+            )
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self._blocksize = blocksize
+        self._device = device
+        self._stream: Any = None
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def channels(self) -> int:
+        return self._channels
+
+    def start(self) -> None:
+        self._stream = sd.OutputStream(
+            samplerate=self._sample_rate,
+            channels=self._channels,
+            dtype="int16",
+            blocksize=self._blocksize,
+            device=self._device,
+        )
+        self._stream.start()
+        logger.info(
+            "Started SoundDevice output: %dHz, %d channels",
+            self._sample_rate,
+            self._channels,
+        )
+
+    def write(self, samples: np.ndarray) -> None:
+        """Write flat int16 samples to the device."""
+        if self._stream is None:
+            return
+        frames = len(samples) // self._channels
+        audio = samples.reshape(frames, self._channels)
+        self._stream.write(audio)
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.close()
+            self._stream = None
+            logger.info("Stopped SoundDevice output")
 
 
 def _check_pyav() -> None:
@@ -103,21 +271,14 @@ def _create_local_participant(user_id: str = "local-user") -> Participant:
 
 
 class LocalOutputAudioTrack:
-    """Audio track that plays PCM data to the speaker using sounddevice."""
+    """Audio track that plays PcmData through an AudioOutput backend.
 
-    def __init__(
-        self,
-        sample_rate: int = 48000,
-        channels: int = 2,
-        blocksize: int = 2048,
-        device: int | None = None,
-    ):
-        _check_sounddevice()
+    Handles PcmData-to-numpy conversion, resampling, and queued playback
+    on a dedicated thread.
+    """
 
-        self._sample_rate = sample_rate
-        self._channels = channels
-        self._blocksize = blocksize
-        self._device = device
+    def __init__(self, audio_output: AudioOutput):
+        self._audio_output = audio_output
         self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=100)
         self._running = False
         self._stopped = False
@@ -125,38 +286,20 @@ class LocalOutputAudioTrack:
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def _playback_loop(self) -> None:
-        """Dedicated thread for audio playback using blocking writes."""
+        """Dedicated thread that drains the queue into the AudioOutput backend."""
         try:
-            with sd.OutputStream(
-                samplerate=self._sample_rate,
-                channels=self._channels,
-                dtype="int16",
-                blocksize=self._blocksize,
-                device=self._device,
-            ) as stream:
-                logger.info(
-                    "Started audio output: %dHz, %d channels",
-                    self._sample_rate,
-                    self._channels,
-                )
-
-                while self._running:
-                    try:
-                        data = self._queue.get(timeout=0.1)
-                        if data is None:
-                            break
-
-                        frames = len(data) // self._channels
-                        audio = data.reshape(frames, self._channels)
-                        stream.write(audio)
-
-                    except queue.Empty:
-                        continue
-
-        except sd.PortAudioError:
-            logger.exception("Audio playback device error")
+            while self._running:
+                try:
+                    data = self._queue.get(timeout=0.1)
+                    if data is None:
+                        break
+                    self._audio_output.write(data)
+                except queue.Empty:
+                    continue
         except ValueError:
             logger.exception("Audio data processing error")
+        except OSError:
+            logger.exception("Audio playback device error")
         finally:
             logger.info("Stopped audio output")
 
@@ -165,6 +308,7 @@ class LocalOutputAudioTrack:
         if self._running or self._stopped:
             return
 
+        self._audio_output.start()
         self._running = True
         self._playback_thread = threading.Thread(
             target=self._playback_loop, daemon=True
@@ -172,9 +316,12 @@ class LocalOutputAudioTrack:
         self._playback_thread.start()
 
     def _process_audio(self, data: PcmData) -> np.ndarray:
-        """Process audio data (resample and convert) - runs in thread pool."""
-        if data.sample_rate != self._sample_rate or data.channels != self._channels:
-            data = data.resample(self._sample_rate, self._channels)
+        """Resample and convert PcmData to flat int16 numpy for the backend."""
+        target_rate = self._audio_output.sample_rate
+        target_channels = self._audio_output.channels
+
+        if data.sample_rate != target_rate or data.channels != target_channels:
+            data = data.resample(target_rate, target_channels)
 
         samples = data.to_int16().samples
 
@@ -211,6 +358,8 @@ class LocalOutputAudioTrack:
         if self._playback_thread is not None:
             self._playback_thread.join(timeout=1.0)
             self._playback_thread = None
+
+        self._audio_output.stop()
 
     async def flush(self) -> None:
         """Clear any pending audio data."""
@@ -365,9 +514,9 @@ class LocalConnection(Connection):
 class LocalTransport(EdgeTransport):
     """EdgeTransport implementation for local audio/video I/O.
 
-    Uses sounddevice for microphone input and speaker output, and PyAV for
-    camera capture. This enables running vision agents locally without cloud
-    dependencies.
+    Uses pluggable audio backends (defaults to sounddevice) and PyAV for
+    camera capture. Pass custom ``audio_input`` / ``audio_output`` objects
+    to use alternative hardware (e.g. Reachy Mini GStreamer).
     """
 
     def __init__(
@@ -382,16 +531,28 @@ class LocalTransport(EdgeTransport):
         video_width: int = 640,
         video_height: int = 480,
         video_fps: int = 30,
+        audio_input: AudioInput | None = None,
+        audio_output: AudioOutput | None = None,
     ):
         super().__init__()
-        _check_sounddevice()
 
-        self._sample_rate = sample_rate
-        self._input_channels = input_channels
-        self._output_channels = output_channels
-        self._blocksize = blocksize
-        self._input_device = input_device
-        self._output_device = output_device
+        if audio_input is None:
+            audio_input = SoundDeviceInput(
+                sample_rate=sample_rate,
+                channels=input_channels,
+                blocksize=blocksize,
+                device=input_device,
+            )
+        if audio_output is None:
+            audio_output = SoundDeviceOutput(
+                sample_rate=sample_rate,
+                channels=output_channels,
+                blocksize=blocksize * 2,
+                device=output_device,
+            )
+
+        self._audio_input: AudioInput = audio_input
+        self._audio_output: AudioOutput = audio_output
 
         self._video_device = video_device
         self._video_width = video_width
@@ -402,8 +563,6 @@ class LocalTransport(EdgeTransport):
         self.events.register_events_from_module(edge_events)
         self._local_participant = _create_local_participant()
 
-        self._input_stream: Any = None
-        self._input_queue: asyncio.Queue[np.ndarray] = asyncio.Queue()
         self._mic_task: asyncio.Task[None] | None = None
         self._running = False
         self._audio_track: LocalOutputAudioTrack | None = None
@@ -411,14 +570,14 @@ class LocalTransport(EdgeTransport):
         self._connection: LocalConnection | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    async def _microphone_callback_async(self, data: np.ndarray) -> None:
-        """Process microphone data and emit AudioReceivedEvent."""
+    def _emit_audio_event(self, data: np.ndarray) -> None:
+        """Convert raw numpy audio to PcmData and emit AudioReceivedEvent."""
         samples = data.flatten().astype(np.int16)
         pcm = PcmData(
             samples=samples,
-            sample_rate=self._sample_rate,
+            sample_rate=self._audio_input.sample_rate,
             format=AudioFormat.S16,
-            channels=self._input_channels,
+            channels=self._audio_input.channels,
         )
         pcm.participant = self._local_participant
 
@@ -430,57 +589,34 @@ class LocalTransport(EdgeTransport):
             )
         )
 
-    def _microphone_callback(
-        self,
-        indata: np.ndarray,
-        frames: int,
-        time_info: object,
-        status: object,
-    ) -> None:
-        """Sounddevice callback for microphone input."""
-        if status:
-            logger.warning("Audio input status: %s", status)
-
-        if self._running and self._loop is not None:
-            self._loop.call_soon_threadsafe(self._input_queue.put_nowait, indata.copy())
-
-    async def _microphone_loop(self) -> None:
-        """Process microphone input from the queue."""
+    async def _mic_polling_loop(self) -> None:
+        """Poll audio_input.read() in an executor thread and emit events."""
         try:
             while self._running:
-                try:
-                    data = await asyncio.wait_for(self._input_queue.get(), timeout=0.1)
-                    await self._microphone_callback_async(data)
-                except asyncio.TimeoutError:
-                    continue
+                assert self._loop is not None
+                data = await self._loop.run_in_executor(
+                    None, self._audio_input.read
+                )
+                if data is not None:
+                    self._emit_audio_event(data)
         except asyncio.CancelledError:
-            logger.debug("Microphone loop cancelled")
+            logger.debug("Mic polling loop cancelled")
             raise
 
     async def _start_audio(self) -> None:
-        """Start microphone capture."""
+        """Start microphone capture via the audio input backend."""
         if self._running:
             return
 
         self._running = True
         self._loop = asyncio.get_running_loop()
-
-        self._input_stream = sd.InputStream(
-            samplerate=self._sample_rate,
-            channels=self._input_channels,
-            dtype="int16",
-            blocksize=self._blocksize,
-            device=self._input_device,
-            callback=self._microphone_callback,
-        )
-        self._input_stream.start()
+        self._audio_input.start()
         logger.info(
             "Started microphone: %dHz, %d channels",
-            self._sample_rate,
-            self._input_channels,
+            self._audio_input.sample_rate,
+            self._audio_input.channels,
         )
-
-        self._mic_task = asyncio.create_task(self._microphone_loop())
+        self._mic_task = asyncio.create_task(self._mic_polling_loop())
 
     async def _stop_audio(self) -> None:
         """Stop all audio and video streams."""
@@ -494,11 +630,8 @@ class LocalTransport(EdgeTransport):
                 pass
             self._mic_task = None
 
-        if self._input_stream is not None:
-            self._input_stream.stop()
-            self._input_stream.close()
-            self._input_stream = None
-            logger.info("Stopped microphone")
+        self._audio_input.stop()
+        logger.info("Stopped microphone")
 
         if self._audio_track is not None:
             self._audio_track.stop()
@@ -523,13 +656,9 @@ class LocalTransport(EdgeTransport):
     def create_audio_track(
         self, sample_rate: int = 48000, stereo: bool = True
     ) -> "LocalOutputAudioTrack":
-        """Create an audio track that plays on the local speaker."""
-        channels = 2 if stereo else 1
+        """Create an audio track that plays through the audio output backend."""
         self._audio_track = LocalOutputAudioTrack(
-            sample_rate=sample_rate,
-            channels=channels,
-            blocksize=self._blocksize,
-            device=self._output_device,
+            audio_output=self._audio_output,
         )
         return self._audio_track
 
