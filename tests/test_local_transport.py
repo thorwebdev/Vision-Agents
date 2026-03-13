@@ -374,15 +374,25 @@ class TestAudioProtocols(BaseTest):
         assert isinstance(_FakeAudioOutput(), AudioOutput)
 
     def test_sounddevice_input_satisfies_protocol(self) -> None:
-        sd = pytest.importorskip("sounddevice")  # noqa: F841
-        from vision_agents.core.edge.local_transport import SoundDeviceInput
+        from vision_agents.core.edge.local_transport import (
+            SOUNDDEVICE_AVAILABLE,
+            SoundDeviceInput,
+        )
+
+        if not SOUNDDEVICE_AVAILABLE:
+            pytest.skip("sounddevice/PortAudio not available")
 
         sdi = SoundDeviceInput()
         assert isinstance(sdi, AudioInput)
 
     def test_sounddevice_output_satisfies_protocol(self) -> None:
-        sd = pytest.importorskip("sounddevice")  # noqa: F841
-        from vision_agents.core.edge.local_transport import SoundDeviceOutput
+        from vision_agents.core.edge.local_transport import (
+            SOUNDDEVICE_AVAILABLE,
+            SoundDeviceOutput,
+        )
+
+        if not SOUNDDEVICE_AVAILABLE:
+            pytest.skip("sounddevice/PortAudio not available")
 
         sdo = SoundDeviceOutput()
         assert isinstance(sdo, AudioOutput)
